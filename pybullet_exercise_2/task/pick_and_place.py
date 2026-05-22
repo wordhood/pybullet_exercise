@@ -314,9 +314,9 @@ class PickAndPlace:
             self.grasp_pos, self.grasp_orn = self.get_link_pose(self.ee_index)
         elif self.num_step < num_step_5 and self.num_step >= num_step_4:
             # 阶段5：通过 Slerp 插值将物体从抓取位移动到放置位
-            step_size = 5  # 每 5 步计算一次插值
-            current_stage = (self.num_step - num_step_3) // step_size
-            total_stages = (num_step_4 - num_step_3) // step_size
+            step_size = 5
+            current_stage = (self.num_step - num_step_4) // step_size
+            total_stages = (num_step_5 - num_step_4) // step_size
 
             start_pos, start_orn = self.grasp_pos, self.grasp_orn
             end_pos, end_orn = self._X2pose(W_X_P)
