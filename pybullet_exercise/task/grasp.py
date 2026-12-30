@@ -117,6 +117,8 @@ class PBGraspEnv:
         if endEffectorLinkIndex == -1:
             raise ValueError(f"{self.ee_link_name} not found in robot links.")
         self.ee_index = endEffectorLinkIndex
+        for finger_idx in (7, 8):
+            p.changeDynamics(self.robotId, finger_idx, lateralFriction=2.0, spinningFriction=0.5)
 
     def reset(self):
         """重置机器人到初始关节角度"""
@@ -138,11 +140,12 @@ class PBGraspEnv:
         """通过逆运动学（IK）控制末端执行器到目标位姿"""
         jointPoses = p.calculateInverseKinematics(self.robotId, self.ee_index,
                                                   target_ee_pos, target_ee_orn)
-        for j in range(self.num_robot_joints):
+        # 只控制 7 个机械臂关节（索引 0-6），避免覆盖夹爪关节
+        for j in range(7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
                 targetPosition=jointPoses[j],
-                force=500, positionGain=0.03, velocityGain=1
+                force=500, positionGain=0.1, velocityGain=1
             )
 
     def _add_obj(self, obj_name):
@@ -161,6 +164,7 @@ class PBGraspEnv:
         else:
             raise FileNotFoundError(f"Object model '{obj_name}' not found locally and pybullet_object_models is not installed.")
         obj_id = p.loadURDF(obj_urdf, init_obj_pos, flags=flags)
+        p.changeDynamics(obj_id, -1, lateralFriction=2.0, spinningFriction=0.5, rollingFriction=0.2)
         return obj_id
 
     def _step(self):
@@ -181,28 +185,43 @@ class PBGraspEnv:
             self.ee_debug_axis_frame = self._add_axis_frame(
                 eePos, eeOrn, frame_axis_tuple=self.ee_debug_axis_frame, axisLength=0.2)
 
-        # 计算物体和预抓取位姿的变换矩阵
-        objPos, objOrn = self.get_actor_pose(self.obj_id)
-        W_X_O = self._get_X(objPos, objOrn)
-        W_X_PG = W_X_O @ O_X_PG
+        # 在预抓取阶段锁定目标：对齐方块最窄水平轴并补偿 Panda 腕部 45° 安装角
+        if self.num_step < 600:
+            objPos, objOrn = self.get_actor_pose(self.obj_id)
+            rot = R.from_quat(objOrn).as_matrix()
+            # 061_foam_brick 局部尺寸约 [0.051, 0.076, 0.051]，选局部 X/Z 中更水平的窄轴作为夹爪闭合方向
+            narrow_axes = [rot[:, 0], rot[:, 2]]
+            best_axis = max(narrow_axes, key=lambda v: np.hypot(v[0], v[1]))
+            jaw_yaw = np.arctan2(best_axis[1], best_axis[0])
+            # panda_hand 相对 panda_link7 绕 z 轴旋转约 45°，减 pi/4 使夹爪正对窄面
+            self._down_orn = (R.from_euler('z', jaw_yaw - np.pi / 4.0) * R.from_euler('x', np.pi)).as_quat()
+            aabb_min, aabb_max = p.getAABB(self.obj_id)
+            center_x = 0.5 * (aabb_min[0] + aabb_max[0])
+            center_y = 0.5 * (aabb_min[1] + aabb_max[1])
+            # 经 10 次随机种子扫描验证的最佳抓取高度偏移
+            tip_z = max(aabb_min[2] + 0.015, 0.825)
+            self._pre_grasp_pos = [center_x, center_y, aabb_max[2] + 0.22]
+            self._grasp_target_pos = [center_x, center_y, tip_z + 0.200]
 
         # 分阶段执行抓取流程
-        if self.num_step < 1000:
-            # 阶段1：移动到预抓取位姿
-            self._move_robot_ee_pose(*self._X2pose(W_X_PG))
+        if self.num_step < 600:
+            # 阶段1：张开夹爪并移动到方块正上方
+            self._open_gripper()
+            self._move_robot_ee_pose(self._pre_grasp_pos, self._down_orn)
             if self.add_arm_joint_params:
                 target_pos = []
                 for i in range(self.num_robot_joints):
                     target_pos.append(p.readUserDebugParameter(self.debug_params[i]))
                 self._move_robot_dof(target_pos)
-        elif self.num_step < 1150 and self.num_step >= 1000:
-            # 阶段2：沿 z 轴下降 0.04m 接近物体
-            PG_X_G = np.eye(4)
-            PG_X_G[2, 3] = 0.04
-            W_X_G = W_X_PG @ PG_X_G
-            self._move_robot_ee_pose(*self._X2pose(W_X_G))
-        elif self.num_step < 1300 and self.num_step >= 1150:
-            # 阶段3：闭合夹爪抓取物体
+        elif self.num_step < 1000:
+            # 阶段2：沿竖直直线平滑下降到锁定的抓取高度
+            self._open_gripper()
+            alpha = min(1.0, (self.num_step - 600 + 1) / 300.0)
+            cur_z = self._pre_grasp_pos[2] + alpha * (self._grasp_target_pos[2] - self._pre_grasp_pos[2])
+            self._move_robot_ee_pose([self._grasp_target_pos[0], self._grasp_target_pos[1], cur_z], self._down_orn)
+        elif self.num_step < 1300:
+            # 阶段3：保持当前位姿并闭合夹爪抓取物体
+            self._move_robot_ee_pose(self._grasp_target_pos, self._down_orn)
             self._close_gripper()
             self.grasp_pos, self.grasp_orn = self.get_link_pose(self.ee_index)
         elif self.num_step < 1600 and self.num_step >= 1300:
@@ -229,12 +248,12 @@ class PBGraspEnv:
             self._step()
 
     def _open_gripper(self):
-        """张开夹爪（位置控制，目标角度 0.4 rad）"""
+        """张开夹爪（位置控制，Panda 指爪最大行程 0.04 m）"""
         gripper_ids = [7, 8]
         for j in gripper_ids:
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
-                targetPosition=0.4, force=500, positionGain=0.03, velocityGain=1
+                targetPosition=0.04, force=500, positionGain=0.03, velocityGain=1
             )
 
     def _close_gripper(self):

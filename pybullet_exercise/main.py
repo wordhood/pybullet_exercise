@@ -21,6 +21,23 @@ LOCAL_YCB_URDFS = {
     'YcbPottedMeatCan': os.path.join("010_potted_meat_can", "010_potted_meat_can.urdf"),
 }
 
+# Allegro 灵巧手张开/闭合对捏姿态（16 关节：index, middle, ring, thumb）
+# 外展关节 (7, 11, 15) 保持 0.0，拇指旋转关节 (19) 设 1.5 与其余手指对捏
+ALLEGRO_OPEN_POS = [
+    0.0, 0.1, 0.2, 0.1,
+    0.0, 0.1, 0.2, 0.1,
+    0.0, 0.1, 0.2, 0.1,
+    1.5, 0.0, 0.1, 0.1,
+]
+ALLEGRO_CLOSE_POS = [
+    0.0, 1.1, 1.2, 0.9,
+    0.0, 1.1, 1.2, 0.9,
+    0.0, 1.1, 1.2, 0.9,
+    1.5, 0.7, 1.0, 0.9,
+]
+# 指尖对捏中心相对 iiwa7_link_7 的实测偏移补偿（竖直朝下时）
+ALLEGRO_EE_OFFSET = (0.040, -0.055, 0.170)
+
 
 class PBGraspEnv:
     """PyBullet 抓取仿真环境，使用 KUKA Allegro 机器人执行抓取任务"""
@@ -124,6 +141,8 @@ class PBGraspEnv:
         if endEffectorLinkIndex == -1:
             raise ValueError(f"{self.ee_link_name} not found in robot links.")
         self.ee_index = endEffectorLinkIndex
+        for link_i in range(7, self.num_robot_joints):
+            p.changeDynamics(self.robotId, link_i, lateralFriction=3.0, spinningFriction=0.6)
 
     def reset(self):
         """重置机器人到初始关节角度"""
@@ -154,7 +173,7 @@ class PBGraspEnv:
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
                 targetPosition=jointPoses[j],
-                force=500, positionGain=0.03, velocityGain=1
+                force=500, positionGain=0.05, velocityGain=1
             )
 
     def _add_obj(self, obj_name):
@@ -174,6 +193,7 @@ class PBGraspEnv:
         else:
             raise FileNotFoundError(f"Object model '{obj_name}' not found locally and pybullet_object_models is not installed.")
         obj_id = p.loadURDF(obj_urdf, init_obj_pos, flags=flags)
+        p.changeDynamics(obj_id, -1, lateralFriction=3.0, spinningFriction=0.6, rollingFriction=0.2)
         return obj_id
 
     def _step(self):
@@ -194,32 +214,37 @@ class PBGraspEnv:
             self.ee_debug_axis_frame = self._add_axis_frame(
                 eePos, eeOrn, frame_axis_tuple=self.ee_debug_axis_frame, axisLength=0.2)
 
-        # 计算物体在世界坐标系下的变换矩阵
-        objPos, objOrn = self.get_actor_pose(self.obj_id)
-        W_X_O = self._get_X(objPos, objOrn)
-        # 计算世界坐标系下的预抓取位姿
-        W_X_PG = W_X_O @ O_X_PG
+        # 在预抓取阶段结束时锁定目标位姿，避免指尖轻触物体后反复追逐弹出
+        ox, oy, oz = ALLEGRO_EE_OFFSET
+        if self.num_step < 600:
+            aabb_min, aabb_max = p.getAABB(self.obj_id)
+            cx = 0.5 * (aabb_min[0] + aabb_max[0])
+            cy = 0.5 * (aabb_min[1] + aabb_max[1])
+            cz = 0.5 * (aabb_min[2] + aabb_max[2])
+            self._down_orn = [1, 0, 0, 0]
+            self._pre_grasp_pos = [cx + ox, cy + oy, aabb_max[2] + 0.28]
+            self._grasp_pos = [cx + ox, cy + oy, cz + oz]
 
         # 分阶段执行抓取流程
-        if self.num_step < 1000:
-            # 阶段1：移动到预抓取位姿
-            self._move_robot_ee_pose(*self._X2pose(W_X_PG))
+        if self.num_step < 600:
+            # 阶段1：张开灵巧手并移动到预抓取位姿
+            self._open_gripper()
+            self._move_robot_ee_pose(self._pre_grasp_pos, self._down_orn)
             if self.add_arm_joint_params:
-                # 如果启用调试滑块，读取滑块值覆盖控制
                 target_pos = []
                 for i in range(self.num_robot_joints):
                     target_pos.append(p.readUserDebugParameter(self.debug_params[i]))
                 self._move_robot_dof(target_pos)
-        elif self.num_step < 1150 and self.num_step >= 1000:
-            # 阶段2：沿 z 轴下降 0.04m 接近物体
-            PG_X_G = np.eye(4)
-            PG_X_G[2, 3] = 0.04  # z 方向偏移
-            W_X_G = W_X_PG @ PG_X_G
-            self._move_robot_ee_pose(*self._X2pose(W_X_G))
-        elif self.num_step < 1300 and self.num_step >= 1150:
-            # 阶段3：闭合夹爪抓取物体
+        elif self.num_step < 1000:
+            # 阶段2：保持张开并沿竖直直线平滑下降到锁定的抓取高度
+            self._open_gripper()
+            alpha = min(1.0, (self.num_step - 600 + 1) / 300.0)
+            cur_z = self._pre_grasp_pos[2] + alpha * (self._grasp_pos[2] - self._pre_grasp_pos[2])
+            self._move_robot_ee_pose([self._grasp_pos[0], self._grasp_pos[1], cur_z], self._down_orn)
+        elif self.num_step < 1300:
+            # 阶段3：保持手腕稳定并柔和闭合灵巧手形成对捏抓取
+            self._move_robot_ee_pose(self._grasp_pos, self._down_orn)
             self._close_gripper()
-            # 记录当前末端位姿，用于后续抬升
             self.grasp_pos, self.grasp_orn = self.get_link_pose(self.ee_index)
         elif self.num_step < 1600 and self.num_step >= 1300:
             # 阶段4：保持夹爪闭合，沿 z 轴缓慢抬升
@@ -245,21 +270,19 @@ class PBGraspEnv:
             self._step()
 
     def _open_gripper(self):
-        """张开灵巧手（位置控制，目标角度 0.04 rad）"""
-        gripper_ids = list(range(7, 23))
-        for j in gripper_ids:
+        """张开灵巧手（外展关节保持 0，拇指旋至对捏位）"""
+        for j, target in enumerate(ALLEGRO_OPEN_POS, start=7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
-                targetPosition=0.04, force=100, positionGain=0.03, velocityGain=1
+                targetPosition=target, force=100, positionGain=0.05, velocityGain=1
             )
 
     def _close_gripper(self):
-        """闭合灵巧手（位置控制，目标角度 0.8 rad）"""
-        gripper_ids = list(range(7, 23))
-        for j in gripper_ids:
+        """闭合灵巧手（四指与拇指对捏夹紧物体）"""
+        for j, target in enumerate(ALLEGRO_CLOSE_POS, start=7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
-                targetPosition=0.8, force=100, positionGain=0.1, velocityGain=0.5
+                targetPosition=target, force=100, positionGain=0.06, velocityGain=0.9
             )
 
     def _get_X(self, pos, orn):

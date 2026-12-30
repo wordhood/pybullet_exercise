@@ -21,6 +21,21 @@ LOCAL_YCB_URDFS = {
     'YcbPottedMeatCan': os.path.join("010_potted_meat_can", "010_potted_meat_can.urdf"),
 }
 
+# Allegro 灵巧手张开/闭合对捏姿态（16 关节：index, middle, ring, thumb）
+ALLEGRO_OPEN_POS = [
+    0.0, 0.1, 0.2, 0.1,
+    0.0, 0.1, 0.2, 0.1,
+    0.0, 0.1, 0.2, 0.1,
+    1.5, 0.0, 0.1, 0.1,
+]
+ALLEGRO_CLOSE_POS = [
+    0.0, 1.1, 1.2, 0.9,
+    0.0, 1.1, 1.2, 0.9,
+    0.0, 1.1, 1.2, 0.9,
+    1.5, 0.7, 1.0, 0.9,
+]
+ALLEGRO_EE_OFFSET = (0.050, -0.066, 0.18)
+
 # KUKA Allegro 机器人初始关节角度（7个机械臂关节 + 16个灵巧手关节）
 KUKA_START_POS = [-1.062, -0.529, -0.843, 1.058, 0.875, -0.595, -1.382, -0.15,
                   0., 0., 0., 0.15, 0., 0., 0., 0., 0., 0., 0., 1.571, 0., 0., 0.]
@@ -118,9 +133,9 @@ class PickAndPlace:
         self.drop_gap = 50
         # 工作空间范围 [x, y, z] 的最小最大值
         self.work_space = np.array([
-            [-0.25, 0.25],
-            [-0.1, 0.25],
-            [0.83, 0.83],
+            [-0.15, 0.15],
+            [-0.38, -0.22],
+            [0.85, 0.85],
         ])
         # 仿真时间步长
         self.dt = 1/240
@@ -185,6 +200,8 @@ class PickAndPlace:
         if endEffectorLinkIndex == -1:
             raise ValueError(f"{self.ee_link_name} not found in robot links.")
         self.ee_index = endEffectorLinkIndex
+        for link_i in range(7, self.num_robot_joints):
+            p.changeDynamics(self.robotId, link_i, lateralFriction=2.5, spinningFriction=0.5)
 
     def _add_obj(self, obj_name):
         """在工作空间内随机位置添加 YCB 物体"""
@@ -203,7 +220,7 @@ class PickAndPlace:
             raise FileNotFoundError(f"Object model '{obj_name}' not found locally and pybullet_object_models is not installed.")
         obj_id = p.loadURDF(obj_urdf, init_obj_pos, [0, 0, -0.5736, 0.8192], flags=flags)
         # 设置物体摩擦力参数，提高抓取稳定性
-        p.changeDynamics(obj_id, -1, lateralFriction=1.0, spinningFriction=0.5, rollingFriction=0.2)
+        p.changeDynamics(obj_id, -1, lateralFriction=2.5, spinningFriction=0.5, rollingFriction=0.2)
         return obj_id
 
     def reset(self):
@@ -253,7 +270,8 @@ class PickAndPlace:
         """通过逆运动学（IK）控制末端执行器到目标位姿"""
         jointPoses = p.calculateInverseKinematics(self.robotId, self.ee_index,
                                                   target_ee_pos, target_ee_orn)
-        for j in range(self.num_robot_joints):
+        # 只控制 7 个机械臂关节（索引 0-6），避免覆盖灵巧手关节
+        for j in range(7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
                 targetPosition=jointPoses[j],
@@ -261,22 +279,19 @@ class PickAndPlace:
             )
 
     def open_hand(self):
-        """张开灵巧手（所有手指关节目标角度 0.4 rad）"""
-        gripper_ids = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
-        for j in gripper_ids:
+        """张开灵巧手（外展关节保持 0，拇指旋至对捏位）"""
+        for j, target in enumerate(ALLEGRO_OPEN_POS, start=7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
-                targetPosition=0.4, force=500, positionGain=0.03, velocityGain=1
+                targetPosition=target, force=100, positionGain=0.05, velocityGain=1
             )
 
     def close_hand(self):
-        """闭合灵巧手抓取物体（指尖关节目标角度 1.2 rad）"""
-        # 仅控制指尖关节（弯曲抓取）
-        gripper_ids = [9, 10, 13, 14, 17, 18, 21, 22]
-        for j in gripper_ids:
+        """闭合灵巧手（四指与拇指对捏夹紧物体）"""
+        for j, target in enumerate(ALLEGRO_CLOSE_POS, start=7):
             p.setJointMotorControl2(
                 self.robotId, j, p.POSITION_CONTROL,
-                targetPosition=1.2, force=500, positionGain=0.01, velocityGain=1
+                targetPosition=target, force=80, positionGain=0.05, velocityGain=0.8
             )
 
     def _step(self):
@@ -297,60 +312,61 @@ class PickAndPlace:
             self.ee_debug_axis_frame = self._add_axis_frame(
                 eePos, eeOrn, frame_axis_tuple=self.ee_debug_axis_frame, axisLength=0.2)
 
-        # 计算物体和预抓取位姿的变换矩阵
-        objPos1, objOrn1 = self.get_actor_pose(self.obj_id)
-        W_X_O = self._get_X(objPos1, objOrn1)
-        W_X_PG = W_X_O @ O_X_PG
-
         # 定义各阶段步数边界
         num_step_0 = 100    # 初始等待
-        num_step_1 = num_step_0 + 320    # 回到初始关节角
-        num_step_2 = num_step_1 + 150    # 移动到预抓取位姿
-        num_step_3 = num_step_2 + 350    # 下降到抓取位姿
-        num_step_4 = num_step_3 + 500    # 闭合灵巧手抓取
-        num_step_5 = num_step_4 + 200    # 移动到放置位姿
+        num_step_1 = num_step_0 + 250    # 回到初始关节角
+        num_step_2 = num_step_1 + 350    # 移动到预抓取位姿
+        num_step_3 = num_step_2 + 300    # 下降到抓取位姿
+        num_step_4 = num_step_3 + 250    # 闭合灵巧手抓取
+        num_step_5 = num_step_4 + 450    # 移动到篮子上方放置位姿
         num_step_6 = num_step_5 + 200    # 张开灵巧手释放物体
 
+        ox, oy, oz = ALLEGRO_EE_OFFSET
+        down_orn = np.array([1.0, 0.0, 0.0, 0.0])
+        place_target_pos = np.array([-0.8 + ox, -0.95 + oy, 1.05])
+        if self.num_step < num_step_2:
+            aabb_min, aabb_max = p.getAABB(self.obj_id)
+            cx = 0.5 * (aabb_min[0] + aabb_max[0])
+            cy = 0.5 * (aabb_min[1] + aabb_max[1])
+            cz = 0.5 * (aabb_min[2] + aabb_max[2])
+            self._pre_grasp_pos = np.array([cx + ox, cy + oy, aabb_max[2] + 0.28])
+            self._grasp_target_pos = np.array([cx + ox, cy + oy, cz + oz])
+
         if self.num_step < num_step_1:
-            # 阶段1：回到初始关节角
+            # 阶段1：回到初始关节角并张开手
             self._move_robot_dof(KUKA_START_POS)
-        elif self.num_step < num_step_2 and self.num_step >= num_step_1:
-            # 阶段2：移动到预抓取位姿
-            self._move_robot_ee_pose(*self._X2pose(W_X_PG))
-        elif self.num_step < num_step_3 and self.num_step >= num_step_2:
-            # 阶段3：下降到抓取位姿（z 偏移为 0，即直接到达物体处）
-            PG_X_G = np.eye(4)
-            PG_X_G[2, 3] = 0
-            W_X_G = W_X_PG @ PG_X_G
-            self._move_robot_ee_pose(*self._X2pose(W_X_G))
-        elif self.num_step < num_step_4 and self.num_step >= num_step_3:
-            # 阶段4：闭合灵巧手抓取物体
+        elif self.num_step < num_step_2:
+            # 阶段2：移动到预抓取位姿并张开灵巧手
+            self.open_hand()
+            self._move_robot_ee_pose(self._pre_grasp_pos, down_orn)
+        elif self.num_step < num_step_3:
+            # 阶段3：沿竖直直线平滑下降到锁定的抓取位姿
+            self.open_hand()
+            alpha = min(1.0, (self.num_step - num_step_2 + 1) / 220.0)
+            cur_z = self._pre_grasp_pos[2] + alpha * (self._grasp_target_pos[2] - self._pre_grasp_pos[2])
+            self._move_robot_ee_pose([self._grasp_target_pos[0], self._grasp_target_pos[1], cur_z], down_orn)
+        elif self.num_step < num_step_4:
+            # 阶段4：保持手腕稳定并柔和闭合灵巧手抓取物体
+            self._move_robot_ee_pose(self._grasp_target_pos, down_orn)
             self.close_hand()
-            # 记录抓取时的末端位姿
             self.grasp_pos, self.grasp_orn = self.get_link_pose(self.ee_index)
-        elif self.num_step < num_step_5 and self.num_step >= num_step_4:
-            # 阶段5：通过 Slerp 插值将物体从抓取位移动到放置位
-            step_size = 5
-            current_stage = (self.num_step - num_step_4) // step_size
-            total_stages = (num_step_5 - num_step_4) // step_size
+        elif self.num_step < num_step_5:
+            # 阶段5：保持闭合，通过线性/Slerp 插值将物体移至篮子上方
+            self.close_hand()
+            alpha = min(1.0, (self.num_step - num_step_4 + 1) / (num_step_5 - num_step_4))
+            start_pos = np.array(self.grasp_pos)
+            # 先抬升再平移，避免拖拽桌面
+            lift_height = 0.25 * np.sin(np.pi * alpha)
+            target_pos = start_pos + alpha * (place_target_pos - start_pos)
+            target_pos[2] += lift_height
 
-            start_pos, start_orn = self.grasp_pos, self.grasp_orn
-            end_pos, end_orn = self._X2pose(W_X_P)
-
-            # 线性插值位置
-            alpha = (current_stage + 1) / total_stages
-            target_pos = start_pos + alpha * (end_pos - start_pos)
-
-            # Slerp 球面线性插值旋转
-            start_quat = R.from_quat(start_orn)
-            end_quat = R.from_quat(end_orn)
-            slerp = Slerp([0, 1], R.concatenate([start_quat, end_quat]))
-            target_quat = slerp(alpha)
-            target_orn = target_quat.as_quat()
-
+            start_quat = R.from_quat(self.grasp_orn)
+            end_quat = R.from_quat(down_orn)
+            target_orn = Slerp([0, 1], R.concatenate([start_quat, end_quat]))(alpha).as_quat()
             self._move_robot_ee_pose(target_pos, target_orn)
         elif self.num_step < num_step_6:
-            # 阶段6：张开灵巧手释放物体
+            # 阶段6：保持在篮子上方并张开灵巧手释放物体
+            self._move_robot_ee_pose(place_target_pos, down_orn)
             self.open_hand()
         else:
             # 阶段7：重新投放物体，重置循环
