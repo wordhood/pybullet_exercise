@@ -2,15 +2,24 @@ import pybullet as p
 import pybullet_data
 import time
 import os
-import pybullet_object_models
 import random
 import numpy as np
 
 from termcolor import cprint
-from pybullet_object_models import ycb_objects
+try:
+    from pybullet_object_models import ycb_objects
+except ImportError:
+    ycb_objects = None
 
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
+
+LOCAL_YCB_URDFS = {
+    'YcbFoamBrick': os.path.join("061_foam_brick", "061_foam_brick.urdf"),
+    'YcbBanana': os.path.join("011_banana", "011_banana.urdf"),
+    'YcbMug': os.path.join("025_mug", "025_mug.urdf"),
+    'YcbPottedMeatCan': os.path.join("010_potted_meat_can", "010_potted_meat_can.urdf"),
+}
 
 # KUKA Allegro 机器人初始关节角度（7个机械臂关节 + 16个灵巧手关节）
 KUKA_START_POS = [-1.062, -0.529, -0.843, 1.058, 0.875, -0.595, -1.382, -0.15,
@@ -118,7 +127,7 @@ class PickAndPlace:
 
         # 调试坐标轴开关
         self.add_debug_line = True
-        self.update_dabug_line_freq = 10
+        self.update_debug_line_freq = 10
         self.obj_debug_axis_frame = None
         self.ee_debug_axis_frame = None
 
@@ -183,10 +192,16 @@ class PickAndPlace:
                        + self.work_space[:, 0]
         flags = p.URDF_USE_INERTIA_FROM_FILE
         # 加载物体，初始姿态为绕 z 轴旋转
-        obj_id = p.loadURDF(
-            os.path.join(ycb_objects.getDataPath(), obj_name, "model.urdf"),
-            init_obj_pos, [0, 0, -0.5736, 0.8192], flags=flags
-        )
+        if ycb_objects is not None:
+            obj_urdf = os.path.join(ycb_objects.getDataPath(), obj_name, "model.urdf")
+        elif obj_name in LOCAL_YCB_URDFS:
+            obj_urdf = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                "assets", "urdf", "ycb", LOCAL_YCB_URDFS[obj_name]
+            )
+        else:
+            raise FileNotFoundError(f"Object model '{obj_name}' not found locally and pybullet_object_models is not installed.")
+        obj_id = p.loadURDF(obj_urdf, init_obj_pos, [0, 0, -0.5736, 0.8192], flags=flags)
         # 设置物体摩擦力参数，提高抓取稳定性
         p.changeDynamics(obj_id, -1, lateralFriction=1.0, spinningFriction=0.5, rollingFriction=0.2)
         return obj_id
@@ -294,6 +309,7 @@ class PickAndPlace:
         num_step_3 = num_step_2 + 350    # 下降到抓取位姿
         num_step_4 = num_step_3 + 500    # 闭合灵巧手抓取
         num_step_5 = num_step_4 + 200    # 移动到放置位姿
+        num_step_6 = num_step_5 + 200    # 张开灵巧手释放物体
 
         if self.num_step < num_step_1:
             # 阶段1：回到初始关节角
@@ -333,7 +349,7 @@ class PickAndPlace:
             target_orn = target_quat.as_quat()
 
             self._move_robot_ee_pose(target_pos, target_orn)
-        elif self.num_step < num_step_5:
+        elif self.num_step < num_step_6:
             # 阶段6：张开灵巧手释放物体
             self.open_hand()
         else:

@@ -51,7 +51,7 @@ pip install git+https://github.com/bulletphysics/bullet3.git#subdirectory=exampl
 ```bash
 cd pybullet_exercise
 python run_task.py          # KUKA Allegro 抓取演示
-cd task && python grasp.py  # Franka Panda 抓取演示
+python -m task.grasp        # Franka Panda 抓取演示
 ```
 
 ### 练习2：Pick-and-Place

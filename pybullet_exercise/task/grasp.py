@@ -2,15 +2,24 @@ import pybullet as p
 import pybullet_data
 import time
 import os
-import pybullet_object_models
 import random
 import numpy as np
 
 from termcolor import cprint
 from task.constants import *
-from pybullet_object_models import ycb_objects
+try:
+    from pybullet_object_models import ycb_objects
+except ImportError:
+    ycb_objects = None
 
 from scipy.spatial.transform import Rotation as R
+
+LOCAL_YCB_URDFS = {
+    'YcbFoamBrick': os.path.join("061_foam_brick", "061_foam_brick.urdf"),
+    'YcbBanana': os.path.join("011_banana", "011_banana.urdf"),
+    'YcbMug': os.path.join("025_mug", "025_mug.urdf"),
+    'YcbPottedMeatCan': os.path.join("010_potted_meat_can", "010_potted_meat_can.urdf"),
+}
 
 
 class PBGraspEnv:
@@ -142,10 +151,16 @@ class PBGraspEnv:
                        + self.work_space[:, 0]
         flags = p.URDF_USE_INERTIA_FROM_FILE
         cprint(f"add obj: {obj_name}", "cyan")
-        obj_id = p.loadURDF(
-            os.path.join(ycb_objects.getDataPath(), obj_name, "model.urdf"),
-            init_obj_pos, flags=flags
-        )
+        if ycb_objects is not None:
+            obj_urdf = os.path.join(ycb_objects.getDataPath(), obj_name, "model.urdf")
+        elif obj_name in LOCAL_YCB_URDFS:
+            obj_urdf = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                "assets", "urdf", "ycb", LOCAL_YCB_URDFS[obj_name]
+            )
+        else:
+            raise FileNotFoundError(f"Object model '{obj_name}' not found locally and pybullet_object_models is not installed.")
+        obj_id = p.loadURDF(obj_urdf, init_obj_pos, flags=flags)
         return obj_id
 
     def _step(self):
@@ -223,12 +238,12 @@ class PBGraspEnv:
             )
 
     def _close_gripper(self):
-        """闭合夹爪（力矩控制，施加 -500 的力）"""
+        """闭合夹爪（位置控制，目标位置 0.0，最大力 500）"""
         gripper_ids = [7, 8]
         for j in gripper_ids:
             p.setJointMotorControl2(
-                self.robotId, j, p.TORQUE_CONTROL,
-                targetPosition=0., force=-500, positionGain=0.1, velocityGain=0.5
+                self.robotId, j, p.POSITION_CONTROL,
+                targetPosition=0.0, force=500, positionGain=0.1, velocityGain=0.5
             )
 
     def _get_X(self, pos, orn):
@@ -276,3 +291,8 @@ class PBGraspEnv:
             replaceItemUniqueId=frame_axis_tuple[2] if frame_axis_tuple is not None else -1)
 
         return frame_x_axis, frame_y_axis, frame_z_axis
+
+
+if __name__ == "__main__":
+    grasp_env = PBGraspEnv()
+    grasp_env.run()
